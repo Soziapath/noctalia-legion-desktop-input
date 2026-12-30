@@ -1,0 +1,832 @@
+diff --git a/README.md b/README.md
+index f0216cb..4bff0f1 100644
+--- a/README.md
++++ b/README.md
+@@ -102,7 +102,13 @@ services.legion-desktop-input = {
+ 
+ Sensitivity is signed units per second at full travel. Acceleration is an exponent applied after the deadzone. Directional axes accept a threshold and repeat rate in Hz. Chords allow 60 ms before firing a single button. Bindings accept a Linux key code, a command name, a Niri action or `disabled = true;`. Keep secrets out of Nix settings.
+ 
+-Without module overrides, the daemon reads `$XDG_CONFIG_HOME/legion-desktop-input/config.json` (default `~/.config/legion-desktop-input/config.json`). Use the same JSON structure as `settings`. Restart the service after changes. Waybar can display the layer with a custom module running `cat "$XDG_RUNTIME_DIR/legion-desktop-input/layer"` every second while connected.
++Without module overrides, the daemon reads `$XDG_CONFIG_HOME/legion-desktop-input/config.json` (default `~/.config/legion-desktop-input/config.json`). Set `services.legion-desktop-input.writableConfig = true` to use the writable file with module `settings` as a fallback. The daemon applies the same built-in defaults in both cases. `APP_CONFIG_DIR` can set the config directory directly.
++
++The `sticks.left` and `sticks.right` objects accept independent `deadzone` and `acceleration` values. Omitted values inherit the global settings. `invert_x` and `invert_y` apply both to relative motion and to directional bindings. Signed sensitivity remains available on each relative axis in each layer. Directional bindings continue to compare stick input with their own threshold.
++
++The source build can reload with `legion-desktop-input --reload` or `systemctl --user reload legion-desktop-input` when `writableConfig` is enabled. A rejected configuration leaves the previous mappings active. `--capabilities` lists the build's backend and available integration features. `--effective-config` prints the validated merged JSON for the CLI's chosen configuration.
++
++The daemon atomically publishes `telemetry.json` and the existing `layer` file under `$XDG_RUNTIME_DIR/legion-desktop-input` or `APP_RUNTIME_DIR`. Telemetry version 1 includes `backend`, `connected`, `layer`, raw normalized `axes` in LX/LY/RX/RY order, `triggers` in LT/RT order, and the names of pressed `buttons`. It refreshes up to 25 times per second while state changes and once a second when idle.
+ 
+ ## Verify and develop
+ 
+diff --git a/nix/home.nix b/nix/home.nix
+index 8bcd2de..9a8b86f 100644
+--- a/nix/home.nix
++++ b/nix/home.nix
+@@ -7,7 +7,8 @@ let
+   target = import ./target.nix pkgs;
+   settingsFile = pkgs.writeText "legion-desktop-input.json" (builtins.toJSON cfg.settings);
+   command = lib.getExe' cfg.package "legion-desktop-input"
+-    + lib.optionalString (cfg.settings != { }) " --config ${settingsFile}";
++    + lib.optionalString (cfg.settings != { })
++      " --${if cfg.writableConfig then "fallback-config" else "config"} ${settingsFile}";
+ in
+ {
+   options.services.legion-desktop-input = {
+@@ -24,7 +25,7 @@ in
+ 
+     package = lib.mkOption {
+       type = lib.types.package;
+-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.${if useInputPlumber then "inputplumber" else "default"};
++      default = self.packages.${pkgs.stdenv.hostPlatform.system}.${if useInputPlumber then "inputplumber" else if cfg.writableConfig then "source" else "default"};
+       defaultText = lib.literalExpression "the package for the selected backend";
+       description = "Daemon package built for the selected backend.";
+     };
+@@ -35,9 +36,12 @@ in
+       description = ''
+         JSON overrides for the built-in controller mappings and daemon settings.
+         An empty set leaves configuration file discovery to the daemon.
++        With writableConfig, these settings are used until the user supplies config.json.
+         These settings are stored in the publicly readable Nix store.
+       '';
+     };
++
++    writableConfig = lib.mkEnableOption "a writable user config and live configuration reload";
+   };
+ 
+   config = lib.mkIf cfg.enable {
+@@ -51,6 +55,8 @@ in
+       Service = lib.optionalAttrs useInputPlumber {
+         Environment = [ "LEGION_TARGET=${target}" ];
+         ExecStopPost = "${target} stop";
++      } // lib.optionalAttrs cfg.writableConfig {
++        ExecReload = "${lib.getExe' cfg.package "legion-desktop-input"} --reload";
+       } // {
+         ExecStart = command;
+         Restart = "on-failure";
+diff --git a/nix/module.nix b/nix/module.nix
+index e0c292d..67a589e 100644
+--- a/nix/module.nix
++++ b/nix/module.nix
+@@ -7,7 +7,8 @@ let
+   target = import ./target.nix pkgs;
+   settingsFile = pkgs.writeText "legion-desktop-input.json" (builtins.toJSON cfg.settings);
+   command = lib.getExe' cfg.package "legion-desktop-input"
+-    + lib.optionalString (cfg.settings != { }) " --config ${settingsFile}";
++    + lib.optionalString (cfg.settings != { })
++      " --${if cfg.writableConfig then "fallback-config" else "config"} ${settingsFile}";
+   udevRules = pkgs.writeTextFile {
+     name = "legion-desktop-input-udev";
+     destination = "/lib/udev/rules.d/70-legion-desktop-input.rules";
+@@ -42,7 +43,7 @@ in
+ 
+     package = lib.mkOption {
+       type = lib.types.package;
+-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.${if useInputPlumber then "inputplumber" else "default"};
++      default = self.packages.${pkgs.stdenv.hostPlatform.system}.${if useInputPlumber then "inputplumber" else if cfg.writableConfig then "source" else "default"};
+       defaultText = lib.literalExpression "the package for the selected backend";
+       description = "Daemon package built for the selected backend.";
+     };
+@@ -53,9 +54,12 @@ in
+       description = ''
+         JSON overrides for the built-in controller mappings and daemon settings.
+         An empty set leaves configuration file discovery to the daemon.
++        With writableConfig, these settings are used until the user supplies config.json.
+         These settings are stored in the publicly readable Nix store.
+       '';
+     };
++
++    writableConfig = lib.mkEnableOption "a writable user config and live configuration reload";
+   };
+ 
+   config = lib.mkIf cfg.enable {
+@@ -83,6 +87,7 @@ in
+       serviceConfig = {
+         ExecStopPost = lib.mkIf useInputPlumber "${target} stop";
+         ExecStart = command;
++        ExecReload = lib.mkIf cfg.writableConfig "${lib.getExe' cfg.package "legion-desktop-input"} --reload";
+         Restart = "on-failure";
+         RestartSec = "2s";
+         UMask = "0077";
+diff --git a/src/main.rs b/src/main.rs
+index 160dfbb..a863e45 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2,15 +2,26 @@
+ mod hid;
+ mod mapping;
+ mod output;
++mod runtime;
+ use serde_json::{json, Value};
+ use std::{
+-    env, fs,
++    env, fs, io,
+     path::PathBuf,
+-    sync::atomic::{AtomicBool, Ordering},
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc,
++    },
+     thread::sleep,
+     time::{Duration, Instant},
+ };
+ 
++const BACKEND: &str = if cfg!(feature = "inputplumber") {
++    "inputplumber"
++} else {
++    "hidraw"
++};
++type Failure = Box<dyn std::error::Error>;
++
+ #[derive(Default, Debug, Clone, PartialEq)]
+ pub struct Pad {
+     pub axes: [f64; 4],
+@@ -65,23 +76,131 @@ fn merge(base: &mut Value, v: Value) {
+         *base = v
+     }
+ }
+-fn main() -> Result<(), Box<dyn std::error::Error>> {
++
++struct SettingsFiles {
++    file: PathBuf,
++    explicit: bool,
++    fallback: Option<PathBuf>,
++    defaults: Value,
++}
++
++impl SettingsFiles {
++    fn read(&self) -> Result<Value, Failure> {
++        let mut settings = self.defaults.clone();
++        let overrides = match fs::read(&self.file) {
++            Ok(data) => Some(data),
++            Err(error) if !self.explicit && error.kind() == io::ErrorKind::NotFound => {
++                self.fallback.as_ref().map(fs::read).transpose()?
++            }
++            Err(error) => return Err(error.into()),
++        };
++        if let Some(data) = overrides {
++            let value: Value = serde_json::from_slice(&data)?;
++            if !value.is_object() {
++                return Err("expected config object".into());
++            }
++            merge(&mut settings, value);
++        }
++        Ok(settings)
++    }
++
++    fn validate(mut settings: Value) -> Result<(mapping::Engine, Arc<Value>), Failure> {
++        let commands = settings
++            .as_object_mut()
++            .ok_or("expected config object")?
++            .remove("commands")
++            .ok_or("missing commands")?;
++        for argv in commands
++            .as_object()
++            .ok_or("expected commands object")?
++            .values()
++        {
++            if !argv
++                .as_array()
++                .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
++            {
++                return Err("expected nonempty command array".into());
++            }
++        }
++        Ok((mapping::Engine::new(settings)?, Arc::new(commands)))
++    }
++}
++
++fn update_session(
++    session: &mut Option<runtime::Session>,
++    files: &SettingsFiles,
++    engine: &mut mapping::Engine,
++    commands: &mut Arc<Value>,
++    devices: Option<&mut output::Devices>,
++    now: Instant,
++) {
++    let Some(stream) = session.as_mut().and_then(|state| state.reload_request(now)) else {
++        return;
++    };
++    let result = (|| {
++        let (replacement, new_commands) = SettingsFiles::validate(files.read()?)?;
++        let releases = engine.replace_with(replacement);
++        *commands = new_commands;
++        if let Some(devices) = devices {
++            for event in releases {
++                devices.emit(event)?;
++            }
++        }
++        Ok::<(), Failure>(())
++    })();
++    if let Err(error) = &result {
++        eprintln!("configuration reload: {error}");
++    }
++    runtime::send_reply(
++        stream,
++        result.as_ref().map(|_| ()).map_err(|error| error.as_ref()),
++    );
++}
++
++fn report(
++    session: &mut Option<runtime::Session>,
++    pad: Option<&Pad>,
++    layer: &str,
++    last_error: &mut String,
++) {
++    if let Some(session) = session {
++        match session.report(pad, layer) {
++            Ok(()) => last_error.clear(),
++            Err(error) if *last_error != error.to_string() => {
++                eprintln!("session state: {error}");
++                *last_error = error.to_string();
++            }
++            _ => {}
++        }
++    }
++}
++
++fn main() -> Result<(), Failure> {
+     unsafe {
+         libc::umask(0o077);
+     }
+     let config = path(&["APP_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"], ".config");
+-    let mut file = config.join("config.json");
+-    let mut explicit = false;
++    let mut files = SettingsFiles {
++        file: config.join("config.json"),
++        explicit: false,
++        fallback: None,
++        defaults: serde_json::from_str(include_str!("../default.json"))?,
++    };
++    files.defaults["commands"] = json!({"launcher":["fuzzel"],"terminal":["foot"],"keyboard":["pkill","-USR1","-x","wvkbd-mobintl"],"gaming":["steamosctl","switch-to-game-mode"]});
++    let runtime = path(&["APP_RUNTIME_DIR", "XDG_RUNTIME_DIR"], "");
+     let mut mode = String::new();
+     let mut args = env::args().skip(1);
+     while let Some(arg) = args.next() {
+         match arg.as_str() {
+             "--config" => {
+-                file = args.next().ok_or("missing config file")?.into();
+-                explicit = true
++                files.file = args.next().ok_or("missing config file")?.into();
++                files.explicit = true
++            }
++            "--fallback-config" => {
++                files.fallback = Some(args.next().ok_or("missing fallback config file")?.into())
+             }
+             "--help" | "-h" => {
+-                println!("legion-desktop-input [--config FILE] [--check | --monitor | --defaults | paths]");
++                println!("legion-desktop-input [--config FILE | --fallback-config FILE] [--check | --monitor | --defaults | --effective-config | --capabilities | --reload | paths]");
+                 return Ok(());
+             }
+             "paths" => {
+@@ -102,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                         "cache",
+                         path(&["APP_CACHE_DIR", "XDG_CACHE_HOME", "HOME"], ".cache"),
+                     ),
+-                    ("runtime", path(&["APP_RUNTIME_DIR", "XDG_RUNTIME_DIR"], "")),
++                    ("runtime", runtime),
+                 ] {
+                     if !p.as_os_str().is_empty() && !p.is_absolute() {
+                         return Err("expected absolute storage path".into());
+@@ -111,37 +230,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                 }
+                 return Ok(());
+             }
+-            "--check" | "--monitor" | "--defaults" => mode = arg,
++            "--check" | "--monitor" | "--defaults" | "--effective-config" | "--capabilities"
++            | "--reload" => mode = arg,
+             _ => return Err(format!("unknown argument {arg}").into()),
+         }
+     }
+-    let mut settings: Value = serde_json::from_str(include_str!("../default.json"))?;
+-    settings["commands"] = json!({"launcher":["fuzzel"],"terminal":["foot"],"keyboard":["pkill","-USR1","-x","wvkbd-mobintl"],"gaming":["steamosctl","switch-to-game-mode"]});
+-    if mode == "--defaults" {
+-        println!("{}", serde_json::to_string_pretty(&settings)?);
+-        return Ok(());
+-    }
+-    if explicit || file.try_exists()? {
+-        merge(&mut settings, serde_json::from_slice(&fs::read(file)?)?)
+-    }
+-    let commands = settings
+-        .as_object_mut()
+-        .ok_or("expected config object")?
+-        .remove("commands")
+-        .unwrap();
+-    for argv in commands
+-        .as_object()
+-        .ok_or("expected commands object")?
+-        .values()
+-    {
+-        if !argv
+-            .as_array()
+-            .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+-        {
+-            return Err("expected nonempty command array".into());
++    match mode.as_str() {
++        "--defaults" => {
++            println!("{}", serde_json::to_string_pretty(&files.defaults)?);
++            return Ok(());
++        }
++        "--capabilities" => {
++            println!(
++                "{}",
++                json!({"backend": BACKEND, "per_stick": true, "live_reload": true, "telemetry_version": 1})
++            );
++            return Ok(());
+         }
++        "--reload" => return runtime::reload(&runtime),
++        "--effective-config" => {
++            let settings = files.read()?;
++            SettingsFiles::validate(settings.clone())?;
++            println!("{}", serde_json::to_string_pretty(&settings)?);
++            return Ok(());
++        }
++        _ => {}
+     }
+-    let mut engine = mapping::Engine::new(settings)?;
++    let (mut engine, mut commands) = SettingsFiles::validate(files.read()?)?;
+     if mode == "--check" {
+         println!("valid configuration");
+         return Ok(());
+@@ -155,35 +270,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             libc::signal(sig, stop as *const () as libc::sighandler_t);
+         }
+     }
+-    let (tx, rx) = std::sync::mpsc::sync_channel(32);
++    let (tx, rx) = std::sync::mpsc::sync_channel::<(Event, Arc<Value>)>(32);
+     std::thread::spawn(move || {
+-        for event in rx {
++        for (event, commands) in rx {
+             if let Err(e) = output::dispatch(event, &commands) {
+                 eprintln!("action: {e}")
+             }
+         }
+     });
+     let mut last_error = String::new();
+-    let runtime = path(&["APP_RUNTIME_DIR", "XDG_RUNTIME_DIR"], "");
+-    let mut layer = String::new();
+-    let lock = if !monitor && runtime.is_absolute() {
+-        fs::create_dir_all(&runtime)?;
+-        let file = fs::File::create(runtime.join("daemon.lock"))?;
+-        if unsafe {
+-            libc::flock(
+-                std::os::fd::AsRawFd::as_raw_fd(&file),
+-                libc::LOCK_EX | libc::LOCK_NB,
+-            )
+-        } != 0
+-        {
+-            return Err("another daemon holds the session lock".into());
+-        }
+-        let _ = fs::remove_file(runtime.join("layer"));
+-        Some(file)
+-    } else {
+-        None
+-    };
++    let mut report_error = String::new();
++    let mut session = (!monitor && runtime.is_absolute())
++        .then(|| runtime::Session::new(runtime))
++        .transpose()?;
+     while !STOP.load(Ordering::Relaxed) {
++        update_session(
++            &mut session,
++            &files,
++            &mut engine,
++            &mut commands,
++            None,
++            Instant::now(),
++        );
++        report(&mut session, None, engine.layer(), &mut report_error);
+         #[cfg(feature = "inputplumber")]
+         let opened = hid::open(monitor);
+         #[cfg(not(feature = "inputplumber"))]
+@@ -233,36 +342,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             if received.elapsed() > Duration::from_millis(300) {
+                 state = Pad::default()
+             }
++            update_session(
++                &mut session,
++                &files,
++                &mut engine,
++                &mut commands,
++                devices.as_mut(),
++                now,
++            );
+             if let Some(d) = devices.as_mut() {
+                 for e in engine.tick(&state, dt.as_secs_f64().min(0.04)) {
+                     match e {
+                         Event::Key(..) | Event::Rel(..) => d.emit(e)?,
+                         _ => {
+-                            if tx.try_send(e).is_err() {
++                            if tx.try_send((e, Arc::clone(&commands))).is_err() {
+                                 eprintln!("action queue full")
+                             }
+                         }
+                     }
+                 }
+             }
+-            if lock.is_some() && layer != engine.layer() {
+-                layer = engine.layer().to_owned();
+-                fs::write(runtime.join("layer.tmp"), &layer)?;
+-                fs::rename(runtime.join("layer.tmp"), runtime.join("layer"))?;
+-            }
++            report(
++                &mut session,
++                Some(&state),
++                engine.layer(),
++                &mut report_error,
++            );
+             if !fresh {
+                 sleep(Duration::from_millis(4))
+             }
+         }
+         if let Some(mut d) = devices {
+-            layer.clear();
+-            if lock.is_some() {
+-                let _ = fs::remove_file(runtime.join("layer"));
+-            }
+             for e in engine.reset() {
+                 d.emit(e)?
+             }
+         }
++        report(&mut session, None, engine.layer(), &mut report_error);
+         sleep(Duration::from_millis(100))
+     }
+     Ok(())
+diff --git a/src/mapping.rs b/src/mapping.rs
+index 711a21f..dcb4f61 100644
+--- a/src/mapping.rs
++++ b/src/mapping.rs
+@@ -18,10 +18,50 @@ struct Config {
+     deadzone: f64,
+     acceleration: f64,
+     #[serde(default)]
++    sticks: Sticks,
++    #[serde(default)]
+     modifiers: BTreeMap<String, String>,
+     layers: BTreeMap<String, Layer>,
+ }
+ 
++#[derive(Default, Deserialize)]
++#[serde(default, deny_unknown_fields)]
++struct Sticks {
++    left: Stick,
++    right: Stick,
++}
++
++#[derive(Default, Deserialize)]
++#[serde(default, deny_unknown_fields)]
++struct Stick {
++    deadzone: Option<f64>,
++    acceleration: Option<f64>,
++    invert_x: bool,
++    invert_y: bool,
++}
++
++#[derive(Clone, Copy)]
++struct StickResponse {
++    deadzone: f64,
++    acceleration: f64,
++}
++
++impl StickResponse {
++    fn validate(self) -> Result<(), String> {
++        if !(0.0..1.0).contains(&self.deadzone) || !(0.1..=8.0).contains(&self.acceleration) {
++            return Err("deadzone must be in [0, 1) and acceleration in [0.1, 8]".into());
++        }
++        Ok(())
++    }
++
++    fn relative_input(self, value: f64) -> f64 {
++        ((value.abs() - self.deadzone) / (1.0 - self.deadzone))
++            .max(0.0)
++            .powf(self.acceleration)
++            .copysign(value)
++    }
++}
++
+ #[derive(Default, Deserialize)]
+ #[serde(default, deny_unknown_fields)]
+ struct Layer {
+@@ -149,9 +189,37 @@ impl Axis {
+ }
+ 
+ impl Config {
++    fn stick_response(&self, stick: &Stick) -> StickResponse {
++        StickResponse {
++            deadzone: stick.deadzone.unwrap_or(self.deadzone),
++            acceleration: stick.acceleration.unwrap_or(self.acceleration),
++        }
++    }
++
++    fn axis_input(&self, index: usize, value: f64) -> (f64, StickResponse) {
++        let stick = if index < 2 {
++            &self.sticks.left
++        } else {
++            &self.sticks.right
++        };
++        let invert = if index % 2 == 0 {
++            stick.invert_x
++        } else {
++            stick.invert_y
++        };
++        let value = value.clamp(-1.0, 1.0);
++        (
++            if invert { -value } else { value },
++            self.stick_response(stick),
++        )
++    }
++
+     fn validate(&mut self) -> Result<(), String> {
+-        if !(0.0..1.0).contains(&self.deadzone) || !(0.1..=8.0).contains(&self.acceleration) {
+-            return Err("deadzone must be in [0, 1) and acceleration in [0.1, 8]".into());
++        self.stick_response(&Stick::default()).validate()?;
++        for (name, stick) in [("left", &self.sticks.left), ("right", &self.sticks.right)] {
++            self.stick_response(stick)
++                .validate()
++                .map_err(|why| format!("sticks.{name}: {why}"))?;
+         }
+         if !self.layers.contains_key("desktop") {
+             return Err("missing desktop layer".into());
+@@ -216,7 +284,7 @@ impl AxisState {
+         binding: &Axis,
+         value: f64,
+         dt: f64,
+-        config: &Config,
++        response: StickResponse,
+         keys: &mut BTreeSet<u16>,
+         events: &mut Vec<Event>,
+     ) {
+@@ -225,10 +293,7 @@ impl AxisState {
+                 relative,
+                 sensitivity,
+             } => {
+-                let magnitude = ((value.abs() - config.deadzone) / (1.0 - config.deadzone))
+-                    .max(0.0)
+-                    .powf(config.acceleration);
+-                self.fraction += magnitude.copysign(value) * sensitivity * dt;
++                self.fraction += response.relative_input(value) * sensitivity * dt;
+                 let whole = self.fraction.trunc() as i32;
+                 self.fraction -= f64::from(whole);
+                 if whole != 0 {
+@@ -329,6 +394,20 @@ impl Engine {
+         self.release_keys()
+     }
+ 
++    pub fn replace_with(&mut self, mut replacement: Self) -> Vec<Event> {
++        replacement.previous_buttons = self.previous_buttons.clone();
++        replacement.blocked = self.previous_buttons.clone();
++        replacement.previous_axes = self.previous_axes;
++        // A held axis may be bound in any layer after reload. It has to reach
++        // neutral before it can fire a newly configured directional action.
++        for (axis, value) in replacement.axes.iter_mut().zip(self.previous_axes) {
++            axis.blocked = value.abs() > 0.0;
++        }
++        let events = self.release_keys();
++        *self = replacement;
++        events
++    }
++
+     pub fn tick(&mut self, pad: &Pad, dt: f64) -> Vec<Event> {
+         let dt = if dt.is_finite() {
+             dt.clamp(0.0, 0.1)
+@@ -463,19 +542,13 @@ impl Engine {
+ 
+         for (index, axis) in AXES.iter().enumerate() {
+             if let Some(binding) = layer.axes.get(*axis).or_else(|| desktop.axes.get(*axis)) {
++                let (value, response) = self.config.axis_input(index, pad.axes[index]);
+                 if let Axis::Directional { threshold, .. } = binding {
+                     if layer_changed && self.previous_axes[index].abs() >= *threshold {
+                         self.axes[index].blocked = true;
+                     }
+                 }
+-                self.axes[index].tick(
+-                    binding,
+-                    pad.axes[index].clamp(-1.0, 1.0),
+-                    dt,
+-                    &self.config,
+-                    &mut keys,
+-                    &mut events,
+-                );
++                self.axes[index].tick(binding, value, dt, response, &mut keys, &mut events);
+             }
+         }
+ 
+@@ -612,4 +685,51 @@ mod tests {
+         options["layers"]["desktop"]["axes"]["rx"] = json!({"relative": 99, "sensitivity": 1100});
+         assert!(Engine::new(options).is_err());
+     }
++
++    #[test]
++    fn stick_overrides_are_independent_and_invert_directional_bindings() {
++        let mut options = config();
++        options["sticks"] = json!({
++            "left": {"deadzone": 0.6},
++            "right": {"deadzone": 0.0, "acceleration": 1.0, "invert_x": true}
++        });
++        let mut engine = Engine::new(options.clone()).unwrap();
++        let mut input = Pad {
++            axes: [0.5, 0.0, 0.5, 0.0],
++            ..Pad::default()
++        };
++        assert_eq!(engine.tick(&input, 0.1), [Event::Rel(0, -55)]);
++        input.axes = [0.0; 4];
++        input.buttons.push("y1");
++        engine.tick(&input, 0.01);
++        input.axes[2] = 1.0;
++        assert_eq!(
++            engine.tick(&input, 0.01),
++            [Event::Action(
++                json!({"SetWindowWidth": {"change": {"AdjustFixed": -24}}})
++            )]
++        );
++        options["sticks"]["left"]["deadzone"] = json!(1.0);
++        assert!(Engine::new(options).is_err());
++    }
++
++    #[test]
++    fn reload_releases_keys_and_waits_for_held_controls() {
++        let mut engine = Engine::new(config()).unwrap();
++        let mut input = pad(&["a", "y1"]);
++        input.axes[2] = 1.0;
++        let mut options = config();
++        options["layers"]["window"]["buttons"]["a"] = json!({"key": 28});
++        let replacement = Engine::new(options.clone()).unwrap();
++        engine.replace_with(replacement);
++        assert!(engine.tick(&input, 0.01).contains(&Event::Key(28, true)));
++        options["layers"]["window"]["buttons"]["a"] = json!({"command": "alternate"});
++        let replacement = Engine::new(options).unwrap();
++        assert_eq!(engine.replace_with(replacement), [Event::Key(28, false)]);
++        assert!(engine.tick(&input, 0.01).is_empty());
++        engine.tick(&Pad::default(), 0.01);
++        assert!(engine
++            .tick(&input, 0.01)
++            .contains(&Event::Command("alternate".into())));
++    }
+ }
+diff --git a/src/runtime.rs b/src/runtime.rs
+new file mode 100644
+index 0000000..b43390b
+--- /dev/null
++++ b/src/runtime.rs
+@@ -0,0 +1,163 @@
++use crate::{Pad, BACKEND};
++use serde::Serialize;
++use std::{
++    fs::{self, File},
++    io::{self, BufRead, BufReader, Write},
++    os::{
++        fd::AsRawFd,
++        unix::net::{UnixListener, UnixStream},
++    },
++    path::{Path, PathBuf},
++    time::{Duration, Instant},
++};
++
++const RELOAD_SOCKET: &str = "reload.sock";
++const TELEMETRY_VERSION: u8 = 1;
++const REPORT_INTERVAL: Duration = Duration::from_millis(40);
++const HEARTBEAT: Duration = Duration::from_secs(1);
++
++#[derive(PartialEq, Serialize)]
++struct Telemetry {
++    version: u8,
++    backend: &'static str,
++    connected: bool,
++    layer: String,
++    axes: [f64; 4],
++    triggers: [f64; 2],
++    buttons: Vec<&'static str>,
++}
++
++pub struct Session {
++    path: PathBuf,
++    _lock: File,
++    listener: UnixListener,
++    last_poll: Instant,
++    next_report: Instant,
++    last_telemetry: Option<(Instant, Telemetry)>,
++    last_layer: Option<String>,
++}
++
++impl Session {
++    pub fn new(path: PathBuf) -> io::Result<Self> {
++        fs::create_dir_all(&path)?;
++        let lock = File::create(path.join("daemon.lock"))?;
++        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
++            return Err(io::Error::other("another daemon holds the session lock"));
++        }
++        for name in [RELOAD_SOCKET, "layer", "telemetry.json"] {
++            match fs::remove_file(path.join(name)) {
++                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
++                _ => {}
++            }
++        }
++        let listener = UnixListener::bind(path.join(RELOAD_SOCKET))?;
++        listener.set_nonblocking(true)?;
++        Ok(Self {
++            path,
++            _lock: lock,
++            listener,
++            last_poll: Instant::now() - REPORT_INTERVAL,
++            next_report: Instant::now(),
++            last_telemetry: None,
++            last_layer: None,
++        })
++    }
++
++    pub fn reload_request(&mut self, now: Instant) -> Option<UnixStream> {
++        if now.duration_since(self.last_poll) < REPORT_INTERVAL {
++            return None;
++        }
++        self.last_poll = now;
++        self.listener.accept().ok().map(|(stream, _)| stream)
++    }
++
++    pub fn report(&mut self, pad: Option<&Pad>, layer: &str) -> io::Result<()> {
++        if self.last_layer.as_deref() != pad.map(|_| layer) {
++            if pad.is_some() {
++                self.atomic_write("layer", layer.as_bytes())?;
++            } else {
++                match fs::remove_file(self.path.join("layer")) {
++                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
++                    _ => {}
++                }
++            }
++            self.last_layer = pad.map(|_| layer.to_owned());
++        }
++
++        let now = Instant::now();
++        if now < self.next_report {
++            return Ok(());
++        }
++        self.next_report = now + REPORT_INTERVAL;
++        let data = Telemetry {
++            version: TELEMETRY_VERSION,
++            backend: BACKEND,
++            connected: pad.is_some(),
++            layer: layer.to_owned(),
++            axes: pad.map_or([0.0; 4], |p| p.axes),
++            triggers: pad.map_or([0.0; 2], |p| p.triggers),
++            buttons: pad.map_or_else(Vec::new, |p| p.buttons.clone()),
++        };
++        if self
++            .last_telemetry
++            .as_ref()
++            .is_some_and(|(last, previous)| {
++                data == *previous && now.duration_since(*last) < HEARTBEAT
++            })
++        {
++            return Ok(());
++        }
++        self.atomic_write("telemetry.json", &serde_json::to_vec(&data)?)?;
++        self.last_telemetry = Some((now, data));
++        Ok(())
++    }
++
++    fn atomic_write(&self, name: &str, data: &[u8]) -> io::Result<()> {
++        let temp = self.path.join(format!("{name}.tmp"));
++        fs::write(&temp, data)?;
++        fs::rename(&temp, self.path.join(name))
++    }
++}
++
++impl Drop for Session {
++    fn drop(&mut self) {
++        for name in [
++            RELOAD_SOCKET,
++            "layer",
++            "telemetry.json",
++            "layer.tmp",
++            "telemetry.json.tmp",
++        ] {
++            let _ = fs::remove_file(self.path.join(name));
++        }
++    }
++}
++
++pub fn send_reply(mut stream: UnixStream, result: Result<(), &dyn std::error::Error>) {
++    let response = match result {
++        Ok(()) => "ok".to_owned(),
++        Err(error) => {
++            let message: String = error.to_string().chars().take(1000).collect();
++            format!("error: {}", message.replace(['\n', '\r'], " "))
++        }
++    };
++    if stream.set_nonblocking(true).is_ok() {
++        let _ = writeln!(stream, "{response}");
++    }
++}
++
++pub fn reload(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
++    if !path.is_absolute() {
++        return Err("reload requires APP_RUNTIME_DIR or XDG_RUNTIME_DIR".into());
++    }
++    let stream = UnixStream::connect(path.join(RELOAD_SOCKET))
++        .map_err(|error| io::Error::other(format!("cannot reach running daemon: {error}")))?;
++    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
++    let mut response = String::new();
++    BufReader::new(stream).read_line(&mut response)?;
++    match response.trim_end() {
++        "ok" => Ok(()),
++        "" => Err("daemon closed the reload socket without a response".into()),
++        error => Err(error.into()),
++    }
++}

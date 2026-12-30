@@ -1,0 +1,10 @@
+[[plugin]]
+id = "soziapath/legion-desktop-input"
+name = "Legion Desktop Input"
+version = "0.1.0"
+plugin_api = 60
+author = "Soziapath"
+license = "MIT"
+icon = "device-gamepad-2"
+description = "Tune the Legion controller for desktop use with InputPlumber, Niri and named profiles."
+tags = ["bar", "panel", "gaming", "hardware", "niri"]
